@@ -173,4 +173,4 @@ Fontes:
     são a garantia de que os tokens coincidem.
   - As regras do pipeline precisam reconhecer valores já mascarados; sem isso, a máscara que chega da origem viraria
     `***`.
-- **Ações decorrentes**: tarefas em `docs/specs/001-pseudonimizacao-logs/tasks.md`.
+- **Ações decorrentes**: concluídas; estado em `docs/specs/001-pseudonimizacao-logs/summary.md`.
