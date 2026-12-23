@@ -359,10 +359,10 @@ check "LGPD (client-logs em claro): ClientMessage e ClientStack mascarados, sem 
       or contains("11987654321") or contains("maria.silva")) | not)' <<<"$fieldnames_message")"
 
 # Retenção (LGPD, ADR-0002): os index sets criados pelo provisioner apagam entre 30 e 35 dias.
-retention_ok="$(api "${GRAYLOG_URL}/api/system/indices/index_sets" | jq '[.index_sets[] | select(.title | IN("Legado", "Cadastro", "Keycloak", "SonarQube", "Grafana", "RabbitMQ"))]
-  | length == 6 and all(.rotation_strategy.index_lifetime_min == "P30D" and .rotation_strategy.index_lifetime_max == "P35D"
+retention_ok="$(api "${GRAYLOG_URL}/api/system/indices/index_sets" | jq '[.index_sets[] | select(.title | IN("Legado", "Cadastro", "Keycloak", "SonarQube", "Grafana", "RabbitMQ", "ClaudeCode"))]
+  | length == 7 and all(.rotation_strategy.index_lifetime_min == "P30D" and .rotation_strategy.index_lifetime_max == "P35D"
     and .data_tiering.index_lifetime_min == "P30D" and .data_tiering.index_lifetime_max == "P35D")')"
-check "Retenção: index sets Legado, Cadastro, Keycloak, SonarQube, Grafana e RabbitMQ guardam de 30 a 35 dias (P30D–P35D)" "$retention_ok"
+check "Retenção: index sets Legado, Cadastro, Keycloak, SonarQube, Grafana, RabbitMQ e ClaudeCode guardam de 30 a 35 dias (P30D–P35D)" "$retention_ok"
 
 # Grafana (projeto ../grafana): JSON no stdout pelo Docker GELF driver (tag grafana). O JSON traz e-mail e login de
 # operador em pares chave/valor e no texto (LGPD): nada disso pode ser indexado em claro.
@@ -621,6 +621,37 @@ field_error="$( (source /provisioning/provision.sh && LGPD_TEXT_FIELDS=(message 
   && render_rule /provisioning/rules/templates/lgpd-cpf.rule.tmpl Cpf) 2>&1 >/dev/null || true)"
 check "provision: nome inválido em LGPD_TEXT_FIELDS é recusado" \
   "$([[ "$field_error" == *"invalid field name for LGPD rule: bad-field"* ]] && echo true || echo false)"
+
+# Claude Code (spec 002 do ../workspace-grafana): input OpenTelemetry gRPC com TLS e token obrigatórios, e stream
+# próprio. A ingestão de ponta a ponta (com e sem token) é provada pelo smoke-telemetry.sh de lá,
+# que envia pelo OpenTelemetry Collector real.
+otel_input="$(api "${GRAYLOG_URL}/api/system/inputs" | jq -c '[.inputs[] | select(.title == "OpenTelemetry gRPC (Claude Code)")]')"
+otel_input_id="$(jq -r '.[0].id // empty' <<<"$otel_input")"
+check "Claude Code: um único input 'OpenTelemetry gRPC (Claude Code)' do tipo OTelGrpcInput, global, porta 4317" \
+  "$(jq 'length == 1 and .[0].type == "org.graylog.inputs.otel.OTelGrpcInput" and .[0].global == true
+    and .[0].attributes.port == 4317 and .[0].attributes.throttling_allowed == true' <<<"$otel_input")"
+check "Claude Code: input OpenTelemetry exige bearer token (valor não exposto pela API)" \
+  "$(jq '(.[0].attributes.bearer_token // "") as $t | ($t | tostring | length) > 0
+    and ($t | tostring | contains(env.OTEL_INPUT_TOKEN // "token-ausente") | not)' <<<"$otel_input")"
+check "Claude Code: input OpenTelemetry com TLS ligado, certificado de certs/ e chave privada gravada cifrada" \
+  "$(jq --arg cert "$(base64 -w0 "${OTEL_TLS_DIR:-/certs}/otel-input.pem")" '.[0].attributes.insecure == false
+    and .[0].attributes.tls_cert == $cert and (.[0].attributes.tls_key | type == "object"
+    and (.encrypted_value | length) > 0 and (tostring | contains("PRIVATE KEY") | not))' <<<"$otel_input")"
+otel_state="$(api "${GRAYLOG_URL}/api/system/inputstates" | jq -r --arg id "$otel_input_id" '[.states[] | select(.id == $id) | .state][0] // "NONE"')"
+check "Claude Code: input OpenTelemetry em RUNNING" "$([[ "$otel_state" == "RUNNING" ]] && echo true || echo false)"
+claudecode_set_id="$(api "${GRAYLOG_URL}/api/system/indices/index_sets" | jq -r '.index_sets[] | select(.title == "ClaudeCode") | .id')"
+check "Claude Code: tokens, custo e duração com tipo numérico fixado no index set ClaudeCode" \
+  "$(api "${GRAYLOG_URL}/api/system/indices/index_sets/types/${claudecode_set_id}?query=otel_attributes_&per_page=200" | jq '
+    [.elements[] | select(.origin == "OVERRIDDEN_INDEX") | {(.field_name): .type}] | add // {} | . == {
+      otel_attributes_cost_usd: "double", otel_attributes_cost_usd_micros: "long", otel_attributes_input_tokens: "long",
+      otel_attributes_output_tokens: "long", otel_attributes_cache_read_tokens: "long",
+      otel_attributes_cache_creation_tokens: "long", otel_attributes_duration_ms: "long" }')"
+claudecode_stream="$(api "${GRAYLOG_URL}/api/streams" | jq -c '[.streams[] | select(.title == "Claude Code - Telemetria")]')"
+claudecode_index_id="$(api "${GRAYLOG_URL}/api/system/indices/index_sets" | jq -r '.index_sets[] | select(.title == "ClaudeCode") | .id')"
+check "Claude Code: stream 'Claude Code - Telemetria' no index set ClaudeCode, fora do padrão, regra service.name ^claude-code(-desktop)?$" \
+  "$(jq --arg i "$claudecode_index_id" 'length == 1 and .[0].index_set_id == $i and .[0].remove_matches_from_default_stream == true
+    and .[0].disabled == false and (.[0].rules | length == 1) and .[0].rules[0].field == "otel_resource_attributes_service_name"
+    and .[0].rules[0].type == 2 and .[0].rules[0].value == "^claude-code(-desktop)?$" and .[0].rules[0].inverted == false' <<<"$claudecode_stream")"
 
 echo
 if [[ "$failures" -gt 0 ]]; then
