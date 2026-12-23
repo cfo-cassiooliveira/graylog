@@ -16,7 +16,8 @@ docker-compose.yml        mongodb, opensearch, graylog, provisioner; rede extern
 provisioning/provision.sh provisionamento idempotente via API REST (inputs, index set, pipeline, streams, alertas)
 provisioning/rules/       regras de pipeline versionadas (*.rule)
 provisioning/rules/templates/  modelos das regras LGPD (uma regra gerada por campo das listas LGPD_* do provision.sh)
-scripts/generate-env.sh   gera o .env com segredos aleatórios
+scripts/generate-env.sh   gera o .env com segredos aleatórios (e certs/ do input OpenTelemetry)
+scripts/test-generate-env.sh  teste do generate-env.sh numa cópia descartável (segredos, permissões, renovação, falha); roda no CI
 scripts/smoke-test.sh     teste ponta a ponta (ingestão, streams, pipeline, mascaramento LGPD, auditoria; carrega o
                           provision.sh com "source", que só define as funções, para testar o próprio script)
 scripts/smoke-network.sh   teste (no host) de que o OpenSearch só é alcançável por "logs-read"
@@ -69,6 +70,12 @@ docs/adr/                 decisões
   Falhas de login em massa` (> 20 `failed to authenticate` em 5 min: 1 linha por tentativa; `invalid credentials` vem 2x).
   A regra 15 não age na tag `rabbitmq`. Usuário do broker no texto **não** é mascarado (risco residual aceito, ADR-0004) (e-mail/CPF no
   texto caem na rede de segurança do `message`). Campo novo do coletor exige revisão do ADR-0004 e caso no smoke.
+- Claude Code (`../workspace-grafana`, spec 002 e ADR-0006 de lá): input `OpenTelemetry gRPC (Claude Code)` (OTLP só de logs, porta
+  4317 só na rede `observability`, TLS 1.3 com a CA local de `certs/` (só arquivos públicos; a chave do input fica em `OTEL_INPUT_TLS_KEY` no `.env`, porque o
+  provisioner roda como `nobody`) e bearer token `OTEL_INPUT_TOKEN`, throttling ligado),
+  index set `ClaudeCode` (tipos fixos: `cost_usd` double; tokens e `duration_ms` long) e stream `Claude Code - Telemetria`.
+  Renovação do certificado e troca do token: README, "Segurança". O que chega já passou pela lista de permitidos do Collector; os campos têm prefixo
+  `otel_attributes_`/`otel_resource_attributes_`. A ingestão ponta a ponta é testada pelo `smoke-telemetry.sh` de lá.
 - Não rode o provisioner/smoke daqui ao mesmo tempo que o do `../keycloak` (falha intermitente `Parent flow doesn't exist`
   no Keycloak, causa não comprovada). O Graylog sobe antes dos demais; os projetos que o usam entram com o
   `docker-compose.graylog.yml` deles (ordem no README do `../keycloak`).
@@ -83,6 +90,7 @@ docs/adr/                 decisões
 ```bash
 ./scripts/generate-env.sh && docker compose up -d --build
 docker compose run --rm provisioner                       # reaplica o provisionamento
+./scripts/test-generate-env.sh                            # teste do generate-env.sh (sem stack; não toca no .env real)
 docker compose run --rm -T -v "$PWD/scripts:/scripts:ro" --entrypoint /scripts/smoke-test.sh provisioner
 # Git Bash (Windows): prefixe com MSYS_NO_PATHCONV=1 (senão o entrypoint vira "C:/Program Files/Git/scripts/...")
 ```

@@ -3,3 +3,7 @@
 # IDE
 .vs/
 .idea/
+# Certificados locais do input OpenTelemetry (gerados por scripts/generate-env.sh)
+certs/
+.certs-work.*/
+.env.tmp.*

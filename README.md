@@ -41,13 +41,14 @@ A primeira subida leva cerca de 1 a 2 minutos (o OpenSearch e o Graylog iniciali
 
 | Item | Detalhe |
 |---|---|
-| Inputs | **GELF TCP 12201** (aplicações, ex.: Serilog), **GELF UDP 12201** (Docker logging driver) e **GELF HTTP 12202** (aplicações que precisam de confirmação: responde 202 ao gravar, ex.: auditoria do Keycloak com fallback) |
+| Inputs | **GELF TCP 12201** (aplicações, ex.: Serilog), **GELF UDP 12201** (Docker logging driver) e **GELF HTTP 12202** (aplicações que precisam de confirmação: responde 202 ao gravar, ex.: auditoria do Keycloak com fallback). **OpenTelemetry gRPC 4317** (telemetria do Claude Code, só pela rede `observability`, sem porta no host, com TLS 1.3 e bearer token obrigatório `OTEL_INPUT_TOKEN`; o certificado vem de uma CA local em `certs/`) |
 | Index set `Legado` | Prefixo `legado`, rotação otimizada por tempo, **retenção `LOG_RETENTION_DAYS`: no mínimo 30 dias, apagado até 5 dias depois (30 a 35 dias)** |
 | Index set `SonarQube` | Prefixo `sonarqube`, mesma retenção `LOG_RETENTION_DAYS` |
 | Index set `Keycloak` | Prefixo `keycloak`, mesma retenção `LOG_RETENTION_DAYS` |
 | Index set `Cadastro` | Prefixo `cadastro`, mesma retenção `LOG_RETENTION_DAYS` (inclui a trilha de pesquisas em logs) |
 | Index set `Grafana` | Prefixo `grafana`, mesma retenção `LOG_RETENTION_DAYS` (logs do Grafana; e-mail/login de operador não são indexados) |
 | Index set `RabbitMQ` | Prefixo `rabbitmq`, mesma retenção `LOG_RETENTION_DAYS` (logs do broker, sem dados pessoais; [ADR-0004](docs/adr/0004-logs-rabbitmq.md)) |
+| Index set `ClaudeCode` | Prefixo `claudecode`, mesma retenção `LOG_RETENTION_DAYS` (eventos de uso do Claude Code, sem prompts, comandos nem dados pessoais: o OpenTelemetry Collector do `../workspace-grafana` só deixa passar uma lista de atributos permitidos). Stream `Claude Code - Telemetria` (`otel_resource_attributes_service_name` casando `^claude-code(-desktop)?$`). Tipos de campo fixos: `otel_attributes_cost_usd` double; tokens (`input`, `output`, `cache_read`, `cache_creation`) e `duration_ms` long |
 | Pipeline `Legado - enriquecimento` | `service_name` a partir da `tag` do Docker; nível real de mensagens do stderr (o Docker marca todo stderr como erro) e dos logs do SonarQube e do PostgreSQL (SonarQube e Keycloak; nível lido do texto, regra `16-text-level-from-content.rule`); JSON do servidor Keycloak vira `level`, `logger`, `thread` e texto; mensagens do listener padrão do Keycloak (`org.keycloak.events`, com username e IP) são descartadas (LGPD) → campos `http_*` do access log JSON do nginx (`legado-web` e `cadastro-web`) → 5xx = erro, 4xx = aviso → `level_name` legível e **mascaramento parcial de dados pessoais** (LGPD, [ADR-0002](docs/adr/0002-mascaramento-parcial-lgpd.md)) |
 | Streams | `Legado - API`, `Legado - Web (nginx)`, `Legado - Infra`, `Legado - Erros` (level ≤ 3), `Legado - Navegador` (eventos do frontend), `Legado - Segurança` (login, logout, tokens recusados, rate limit), `SonarQube - Infra` (servidor e PostgreSQL do SonarQube), `Keycloak - Auditoria` (logins, falhas e ações administrativas, com id técnico do usuário e sem dados pessoais; exceção: `masked_login` mascarado nos eventos de migração, ADR-0007 do keycloak), `Keycloak - Servidor` (servidor e PostgreSQL do Keycloak), `Identidade - Migração`, `Cadastro - API`, `Cadastro - Web (nginx)`, `Cadastro - Erros`, `Cadastro - Navegador`, `Cadastro - Segurança`, `Grafana - Infra` (logs JSON do Grafana, tag `grafana`), `RabbitMQ - Infra` (logs do broker via Fluent Bit, `service_name:rabbitmq`) e `Cadastro - Pesquisa em logs (LGPD)` (trilha de auditoria da pesquisa por token, [ADR-0003](docs/adr/0003-pseudonimizacao-hmac-pesquisavel.md): `audit_event` `log_search_query_issued` ou `log_search_access_denied` (403), com `investigator_id`, `data_type`, `case_reference` e `tokens` (texto único), nunca o valor pesquisado; eventos do navegador ficam fora) |
 | Alertas | Erros na aplicação; erros no navegador; falhas de autenticação em massa (> 20 em 5 min); rate limit acionado; `Legado - Assinatura interna recusada`; API lenta (> 10 requisições acima de 1 s); 5xx no nginx (legado e Cadastro); erros no SonarQube; Keycloak: falhas de login em massa (> 20 em 5 min), auditoria salva no fallback (Graylog ficou indisponível) e erros no servidor; `Identidade - Tentativas de migração inválidas`, `Identidade - Legado indisponível` e `Identidade - Falha ao marcar migração`; Cadastro: erros na aplicação e no navegador, excesso de pesquisas em logs (> 10 do mesmo investigador em 10 min) e acessos negados à pesquisa (> 2 do mesmo usuário em 10 min); RabbitMQ: erros no broker (5 ou mais em 5 min, fora logins recusados) e falhas de login em massa (> 20 em 5 min) |
@@ -163,7 +164,9 @@ Limitação conhecida: não rode o `provisioner` ou o smoke do Graylog junto com
 | `GRAYLOG_ROOT_PASSWORD_SHA2` | Sim | SHA-256 da senha acima (`printf '%s' "<senha>" \| sha256sum`) |
 | `MONGODB_PASSWORD` | Sim | Senha do MongoDB (rede interna) |
 | `GRAYLOG_TIMEZONE` | Não | Fuso da UI (padrão `America/Sao_Paulo`) |
-| `LOG_RETENTION_DAYS` | Não | Retenção dos index sets (legado, SonarQube, Keycloak, Cadastro, Grafana e RabbitMQ) em dias (padrão 30); o smoke espera `P30D`/`P35D` e falha com outro valor |
+| `LOG_RETENTION_DAYS` | Não | Retenção dos index sets (legado, SonarQube, Keycloak, Cadastro, Grafana, RabbitMQ e ClaudeCode) em dias (padrão 30); o smoke espera `P30D`/`P35D` e falha com outro valor |
+| `OTEL_INPUT_TOKEN` | Sim | Bearer token do input OpenTelemetry gRPC; o `generate-env.sh` gera (e acrescenta a um `.env` antigo) e o `generate-env.sh` do `../workspace-grafana` copia. Troca junto com o certificado (procedimento em "Segurança") |
+| `OTEL_INPUT_TLS_KEY` | Sim | Chave privada TLS do input OpenTelemetry (PEM em base64), gerada pelo `generate-env.sh` junto com `certs/`. Fica no `.env` e não em `certs/` porque é segredo e o provisioner roda como `nobody` |
 | `OPENSEARCH_HEAP` | Não | Heap da JVM do OpenSearch (padrão `1g`) |
 
 O `scripts/generate-env.sh` preenche tudo. O `.env` está no `.gitignore`, e o [`.env.example`](.env.example) só
@@ -177,6 +180,10 @@ docker compose run --rm -T -v "$PWD/scripts:/scripts:ro" --entrypoint /scripts/s
 
 No Git Bash (Windows), prefixe com `MSYS_NO_PATHCONV=1`: sem isso o `--entrypoint /scripts/...` vira um caminho do
 Windows e o container falha com `exec: "C:/Program": stat C:/Program: no such file or directory`.
+
+Sem a stack: `./scripts/test-generate-env.sh` testa o `generate-env.sh` numa cópia descartável (token e chave TLS do
+input OpenTelemetry no `.env`, `certs/` só com arquivos públicos e legíveis pelo provisioner, idempotência, renovação,
+migração de `.env` antigo e limpeza quando o openssl falha). Roda no CI, no job do ShellCheck, com as permissões reais do Linux.
 
 Envia mensagens GELF reais (TCP como o Serilog, UDP como o Docker) e confere: ingestão, roteamento para os streams,
 extração dos campos do nginx (legado e Cadastro), `level_name`, a trilha de pesquisas em logs e o **mascaramento
@@ -197,6 +204,16 @@ alerta do RabbitMQ passa do limiar (as mensagens do smoke nunca disparam alerta 
 - Retenção limitada e mascaramento parcial de dados pessoais na gravação (LGPD), como defesa em profundidade. Dado
   mascarado parcialmente ainda é dado pessoal: o acesso ao Graylog continua restrito. Os serviços
   continuam proibidos de logar dados pessoais (Art. IV.6).
+- Input OpenTelemetry (Claude Code): TLS 1.3 com certificado de uma **CA local** (EC P-256, 825 dias; a chave da CA é
+  descartada depois de assinar) e bearer token. `certs/` (fora do git, `0755`) guarda só o que é público: `otel-ca.pem`,
+  em que o Collector confia (`../graylog/certs/otel-ca.pem`), e `otel-input.pem`. A chave do input fica no `.env`
+  (`OTEL_INPUT_TLS_KEY`).
+  **Renovar o certificado**: (1) apague `certs/`; (2) `./scripts/generate-env.sh` (gera CA, certificado e chave novos e
+  mantém o token); (3) `docker compose run --rm provisioner` (o certificado novo dispara a atualização do input); (4) no
+  `../workspace-grafana`, `docker compose -f docker-compose.telemetry.yml up -d --force-recreate otel-collector` e
+  `./scripts/smoke-telemetry.sh`. **Trocar o token**: apague também a linha `OTEL_INPUT_TOKEN` do `.env` no passo 1 (a
+  API devolve o token cifrado e o provisioner só percebe a troca junto com a do certificado) e, no passo 4, apague a mesma
+  linha do `.env` do `../workspace-grafana` e rode o `./scripts/generate-env.sh` de lá antes de recriar o Collector.
 - Uso **local/desenvolvimento**. Para produção, veja as ressalvas do ADR-0001 (TLS, Data Node/segurança do OpenSearch).
 
 ## Grafana

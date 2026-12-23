@@ -11,6 +11,8 @@ set -euo pipefail
 : "${GRAYLOG_ADMIN_USER:?GRAYLOG_ADMIN_USER is required}"
 : "${GRAYLOG_ADMIN_PASSWORD:?GRAYLOG_ADMIN_PASSWORD is required}"
 RETENTION_DAYS="${LOG_RETENTION_DAYS:-30}"
+# Certificado e chave do input OpenTelemetry (montados só para leitura a partir de certs/).
+OTEL_TLS_DIR="${OTEL_TLS_DIR:-/certs}"
 DEFAULT_STREAM_ID="000000000000000000000001"
 RULES_DIR="/provisioning/rules"
 
@@ -78,6 +80,50 @@ input_state() {
   api GET /system/inputstates | jq -r --arg id "$1" '[.states[] | select(.id == $id) | .state][0] // "NONE"'
 }
 
+# Input OpenTelemetry (gRPC, só logs) da telemetria do Claude Code (spec 002 do ../workspace-grafana): recebe só do
+# OpenTelemetry Collector, pela rede "observability", sem porta publicada no host. TLS (certificado de certs/, gerado
+# pelo generate-env.sh) e bearer token obrigatórios. O throttling faz o Graylog parar de ler com a fila interna cheia
+# em vez de descartar; o Collector tenta de novo, com a fila em disco. Diferente dos demais inputs, este é
+# sincronizado quando o certificado muda (renovação de certificado e token juntos).
+# Uso: ensure_otel_input "Título" [porta, padrão 4317]
+ensure_otel_input() {
+  local title="$1" port="${2:-4317}" id state created=false cert_b64 key_b64 config current
+  : "${OTEL_INPUT_TOKEN:?OTEL_INPUT_TOKEN is required}" "${OTEL_INPUT_TLS_KEY:?OTEL_INPUT_TLS_KEY is required}"
+  # TLS obrigatório: o Collector só envia o bearer token com transporte cifrado. O Graylog espera o PEM em base64:
+  # o certificado (público) vem de certs/ e a chave (segredo) já chega em base64 pelo .env.
+  cert_b64="$(base64 -w0 "${OTEL_TLS_DIR}/otel-input.pem")"
+  key_b64="$OTEL_INPUT_TLS_KEY"
+  config="$(jq -nc --argjson port "$port" --arg token "$OTEL_INPUT_TOKEN" --arg cert "$cert_b64" --arg key "$key_b64" '{
+    bind_address: "0.0.0.0", port: $port, bearer_token: $token, insecure: false, tls_cert: $cert, tls_key: $key,
+    throttling_allowed: true, max_inbound_msg_size: 4194304 }')"
+  id="$(api GET /system/inputs | jq -r --arg t "$title" '.inputs[] | select(.title == $t) | .id' | head -1)"
+  if [[ -z "$id" ]]; then
+    created=true
+    id="$(api POST /system/inputs "$(jq -nc --arg t "$title" --argjson c "$config" '{
+      title: $t, type: "org.graylog.inputs.otel.OTelGrpcInput", global: true, configuration: $c }')" | jq -r '.id')"
+    log "input created: ${title}"
+  else
+    # Sincroniza quando o certificado ou o TLS divergem. A chave e o token voltam cifrados da API e não dá para
+    # compará-los: por isso token e certificado são renovados juntos (generate-env.sh), e o certificado novo dispara a
+    # atualização com o token atual.
+    current="$(api GET "/system/inputs/${id}" | jq -c '{insecure: .attributes.insecure, tls_cert: .attributes.tls_cert, port: .attributes.port}')"
+    if [[ "$current" != "$(jq -nc --argjson port "$port" --arg cert "$cert_b64" '{insecure: false, tls_cert: $cert, port: $port}')" ]]; then
+      api PUT "/system/inputs/${id}" "$(jq -nc --arg t "$title" --argjson c "$config" '{
+        title: $t, type: "org.graylog.inputs.otel.OTelGrpcInput", global: true, configuration: $c }')" >/dev/null
+      created=true
+      log "input updated: ${title} (TLS certificate or settings changed)"
+    fi
+  fi
+  for _ in $(seq 1 15); do
+    state="$(input_state "$id")"
+    [[ "$state" == "RUNNING" ]] && return 0
+    [[ "$state" == "STARTING" || ( "$created" == "true" && "$state" == "NONE" ) ]] || break
+    sleep 2
+  done
+  api PUT "/system/inputstates/${id}" >/dev/null
+  log "input started: ${title} (state was ${state})"
+}
+
 # ---------------------------------------------------------------- index set
 ensure_index_set() {
   local title="$1" prefix="$2" description="$3"
@@ -98,6 +144,30 @@ ensure_index_set() {
     log "index set created: ${title} (retention ${RETENTION_DAYS} days)"
   fi
   echo "$id"
+}
+
+# ---------------------------------------------------------------- tipos de campo
+# Fixa o tipo de campos de um index set (mapeamento customizado), em vez de depender do primeiro valor recebido em cada
+# índice: um índice novo que inferisse texto quebraria as somas do dashboard sem aviso. Só grava o que diverge e, se
+# mudou algo, rotaciona o índice ativo uma vez para o tipo valer já (o índice antigo segue com o tipo que tinha).
+# Uso: ensure_field_types <id do index set> campo=tipo ...   (tipos: long, double, string, boolean, date, ip...)
+ensure_field_types() {
+  local index_set="$1" pair field type current changed=false
+  shift
+  for pair in "$@"; do
+    field="${pair%%=*}" type="${pair#*=}"
+    current="$(api GET "/system/indices/index_sets/types/${index_set}?query=${field}&per_page=50" \
+      | jq -r --arg f "$field" '.elements[] | select(.field_name == $f) | "\(.type)/\(.origin)"')"
+    [[ "$current" == "${type}/OVERRIDDEN_INDEX" ]] && continue
+    api PUT /system/indices/mappings "$(jq -nc --arg i "$index_set" --arg f "$field" --arg t "$type" \
+      '{index_sets: [$i], field: $f, type: $t, rotate: false}')" >/dev/null
+    log "field type set: ${field}=${type}"
+    changed=true
+  done
+  if [[ "$changed" == "true" ]]; then
+    api POST "/cluster/deflector/${index_set}/cycle" >/dev/null
+    log "index set rotated after field type change: ${index_set}"
+  fi
 }
 
 # ---------------------------------------------------------------- streams
@@ -285,6 +355,7 @@ ensure_input "GELF TCP (aplicações)" "org.graylog2.inputs.gelf.tcp.GELFTCPInpu
 ensure_input "GELF UDP (Docker logging driver)" "org.graylog2.inputs.gelf.udp.GELFUDPInput"
 # HTTP responde 202 ao gravar: para quem precisa saber se o log chegou (ex.: auditoria do Keycloak com fallback).
 ensure_input "GELF HTTP (aplicações com confirmação)" "org.graylog2.inputs.gelf.http.GELFHttpInput" 12202
+ensure_otel_input "OpenTelemetry gRPC (Claude Code)"
 
 legado_index="$(ensure_index_set "Legado" "legado" "Logs do sistema legado (retenção limitada por LGPD).")"
 sonarqube_index="$(ensure_index_set "SonarQube" "sonarqube" "Logs do SonarQube e do seu PostgreSQL (retenção limitada).")"
@@ -293,6 +364,13 @@ cadastro_index="$(ensure_index_set "Cadastro" "cadastro" "Logs do Cadastro (rete
 grafana_index="$(ensure_index_set "Grafana" "grafana" "Logs do Grafana (retenção limitada por LGPD).")"
 # RabbitMQ (ADR-0004): logs de infraestrutura sem dados pessoais; mesma retenção dos demais (LOG_RETENTION_DAYS).
 rabbitmq_index="$(ensure_index_set "RabbitMQ" "rabbitmq" "Logs do broker RabbitMQ (infraestrutura, retenção limitada).")"
+# Claude Code (spec 002 do ../workspace-grafana): eventos de uso já sem conteúdo nem dados pessoais (lista de
+# permitidos no OpenTelemetry Collector); mesma retenção dos demais (LOG_RETENTION_DAYS).
+claudecode_index="$(ensure_index_set "ClaudeCode" "claudecode" "Eventos de uso do Claude Code (sem conteúdo, retenção limitada).")"
+# Campos somados pelo dashboard semanal do workspace-grafana (tokens, custo e duração).
+ensure_field_types "$claudecode_index" otel_attributes_cost_usd=double otel_attributes_cost_usd_micros=long \
+  otel_attributes_input_tokens=long otel_attributes_output_tokens=long otel_attributes_cache_read_tokens=long \
+  otel_attributes_cache_creation_tokens=long otel_attributes_duration_ms=long
 
 for rule in "$RULES_DIR"/*.rule; do ensure_rule "$(cat "$rule")"; done
 
@@ -394,6 +472,10 @@ grafana_stream="$(ensure_stream "Grafana - Infra" "Logs do servidor Grafana (log
 # (numérico syslog, convertido na origem), o texto e service_name/tag "rabbitmq". Não precisa de regra de pipeline própria.
 rabbitmq_stream="$(ensure_stream "RabbitMQ - Infra" "Logs do broker RabbitMQ (usuários técnicos, sem dados pessoais)." "$rabbitmq_index" true \
   "[$(stream_rule service_name 1 rabbitmq)]")"
+# Claude Code: o input OpenTelemetry grava o atributo de recurso service.name como otel_resource_attributes_service_name
+# ("claude-code" no terminal e nas IDEs, "claude-code-desktop" na aba Code do Claude Desktop).
+claudecode_stream="$(ensure_stream "Claude Code - Telemetria" "Eventos de uso do Claude Code: tokens, custo, ferramentas e erros (sem prompts nem comandos)." "$claudecode_index" true \
+  "[$(stream_rule otel_resource_attributes_service_name 2 '^claude-code(-desktop)?$')]")"
 # Keycloak (projeto ../keycloak): auditoria via GELF HTTP (listener workspace-audit, sem dados pessoais) e
 # servidor/PostgreSQL pelo Docker GELF driver.
 keycloak_audit_stream="$(ensure_stream "Keycloak - Auditoria" "Logins, falhas e ações administrativas (id técnico do usuário, sem dados pessoais)." "$keycloak_index" true \
@@ -497,4 +579,4 @@ ensure_event "Cadastro - Excesso de pesquisas em logs" "Mais de 10 pesquisas em 
 ensure_event "Cadastro - Acessos negados à pesquisa em logs" "Mais de 2 tentativas negadas (403) de pesquisa em logs do mesmo usuário em 10 minutos." 3 \
   "$cadastro_log_search_stream" "${REAL} AND audit_event:log_search_access_denied" 2 10 investigator_id
 
-log "done (streams: cadastro-api=${cadastro_api_stream} cadastro-security=${cadastro_security_stream} cadastro-log-search=${cadastro_log_search_stream} migration=${migration_stream} api=${api_stream} web=${web_stream} infra=${infra_stream} errors=${errors_stream} browser=${browser_stream} security=${security_stream} sonarqube=${sonarqube_stream} grafana=${grafana_stream} rabbitmq=${rabbitmq_stream} keycloak-audit=${keycloak_audit_stream} keycloak-server=${keycloak_server_stream})"
+log "done (streams: cadastro-api=${cadastro_api_stream} cadastro-security=${cadastro_security_stream} cadastro-log-search=${cadastro_log_search_stream} migration=${migration_stream} api=${api_stream} web=${web_stream} infra=${infra_stream} errors=${errors_stream} browser=${browser_stream} security=${security_stream} sonarqube=${sonarqube_stream} grafana=${grafana_stream} rabbitmq=${rabbitmq_stream} claudecode=${claudecode_stream} keycloak-audit=${keycloak_audit_stream} keycloak-server=${keycloak_server_stream})"

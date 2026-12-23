@@ -28,6 +28,10 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: docker run --rm -v "$PWD:/mnt" -w /mnt "$SHELLCHECK_IMAGE" -S warning scripts/*.sh provisioning/*.sh
+      # Segredos e certificados do input OpenTelemetry (spec 002 do workspace-grafana): permissões reais do Linux,
+      # renovação, migração de .env antigo e limpeza quando o openssl falha. Roda numa cópia descartável do script.
+      - name: teste do generate-env.sh
+        run: bash scripts/test-generate-env.sh
 
   secrets:
     name: gitleaks (segredos em todo o histórico)

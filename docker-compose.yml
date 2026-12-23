@@ -105,6 +105,18 @@ services:
       GRAYLOG_ADMIN_USER: admin
       GRAYLOG_ADMIN_PASSWORD: ${GRAYLOG_ROOT_PASSWORD:?defina GRAYLOG_ROOT_PASSWORD no .env}
       LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
+      # Bearer token do input OpenTelemetry (Claude Code); .env antigo: rode o generate-env.sh, que o acrescenta.
+      OTEL_INPUT_TOKEN: ${OTEL_INPUT_TOKEN:?defina OTEL_INPUT_TOKEN no .env (rode ./scripts/generate-env.sh)}
+      # Chave TLS do input (PEM em base64): segredo, por isso no .env e não em certs/ (o provisioner roda como nobody).
+      OTEL_INPUT_TLS_KEY: ${OTEL_INPUT_TLS_KEY:?defina OTEL_INPUT_TLS_KEY no .env (rode ./scripts/generate-env.sh)}
+    volumes:
+      # Certificado TLS do input OpenTelemetry (gerado pelo generate-env.sh; sem ele o provisionamento falha).
+      - type: bind
+        source: ./certs
+        target: /certs
+        read_only: true
+        bind:
+          create_host_path: false
     networks: [graylog-internal]
     restart: "no"
 
