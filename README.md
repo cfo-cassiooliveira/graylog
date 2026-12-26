@@ -37,6 +37,15 @@ docker compose up -d --build   # sobe mongodb, opensearch, graylog e roda o prov
 Acesse **http://localhost:9000** com o usuário `admin` e a senha `GRAYLOG_ROOT_PASSWORD` do `.env`.
 A primeira subida leva cerca de 1 a 2 minutos (o OpenSearch e o Graylog inicializam os índices).
 
+## Acesso pelo DBX (opcional, só local)
+
+O `docker-compose.dbx.yml` publica o MongoDB em `127.0.0.1:27017` e o OpenSearch em `127.0.0.1:9200` para o cliente de
+banco DBX. O OpenSearch roda sem o plugin de segurança em dev: a porta dá acesso total, por isso só no loopback.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dbx.yml up -d
+```
+
 ## O que é provisionado (`provisioning/provision.sh`, idempotente)
 
 | Item | Detalhe |
