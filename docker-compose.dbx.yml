@@ -1,0 +1,10 @@
+# Uso local com o DBX (cliente de banco): publica o MongoDB e o OpenSearch só no loopback do host.
+# O OpenSearch roda sem o plugin de segurança em dev, então a porta dá acesso total: nunca troque o 127.0.0.1.
+# Sobe com: docker compose -f docker-compose.yml -f docker-compose.dbx.yml up -d
+services:
+  mongodb:
+    ports:
+      - "127.0.0.1:27017:27017"
+  opensearch:
+    ports:
+      - "127.0.0.1:9200:9200"
